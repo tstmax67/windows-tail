@@ -9,11 +9,13 @@
   - Creates a TCP/22 allow rule scoped to Tailscale IPv4/IPv6 source ranges.
   - Installs Tailscale if needed and enables Windows unattended mode.
   - Best-effort suppression of common Tailscale UI/tray auto-start entries.
+  - Removes Tailscale Start Menu entries and pinned taskbar icons.
   - Installs a SYSTEM scheduled task that checks Tailscale every minute.
 
-  The watchdog can check the local Tailscale service/backend by itself. To also
-  detect loss of the route to the tailnet (for example, when another VPN changes
-  routing), pass -HealthCheckPeer with a stable, normally-online tailnet peer.
+  The watchdog checks only the local Tailscale service and backend state.
+
+  If -HealthCheckPeer is supplied, one POST request is sent to it on port 1821
+  at the end of setup. It is not pinged, saved, or used for anything else.
 
 .REQUIREMENTS
   Windows 10/11 or Windows Server 2016+, 64-bit Windows PowerShell 5.1+, and
@@ -23,7 +25,7 @@
   .\Setup-SSH-Tailscale.ps1
   .\Setup-SSH-Tailscale.ps1 -AuthKey 'tskey-auth-xxxxxxxxxxxx'
   .\Setup-SSH-Tailscale.ps1 -AuthKey 'tskey-auth-xxxxxxxxxxxx' -HealthCheckPeer '100.90.80.70'
-  .\Setup-SSH-Tailscale.ps1 -HealthCheckPeer 'home-server' -DownMinutes 5 -RetryMinutes 10
+  .\Setup-SSH-Tailscale.ps1 -DownMinutes 5 -RetryMinutes 10
 
 .NOTES
   Pass -AuthKey to provide a pre-authentication key non-interactively. If omitted,
@@ -49,10 +51,7 @@ param(
 
     [Parameter()]
     [ValidateRange(5, 1440)]
-    [int]$RetryMinutes = 10,
-
-    [Parameter()]
-    [string]$ClipUrl = 'http://127.0.0.1:1821/'
+    [int]$RetryMinutes = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -375,15 +374,56 @@ function Hide-TailscaleUI {
     Write-Warning 'A future Tailscale update or alternate startup mechanism may restore the tray process.'
 }
 
+function Remove-TailscaleShortcuts {
+    Write-Step 'Removing Tailscale Start Menu entries and taskbar pins'
+
+    # Cover the all-users Start Menu and every local user profile.
+    $startMenus = @([Environment]::GetFolderPath('CommonPrograms'))
+    $pinFolders = @()
+    $profiles = Get-ChildItem -LiteralPath (Join-Path $env:SystemDrive 'Users') -Directory -ErrorAction SilentlyContinue
+    foreach ($userProfile in $profiles) {
+        $roaming = Join-Path $userProfile.FullName 'AppData\Roaming\Microsoft'
+        $startMenus += Join-Path $roaming 'Windows\Start Menu\Programs'
+        $pinFolders += Join-Path $roaming 'Internet Explorer\Quick Launch\User Pinned\TaskBar'
+    }
+
+    # Unpin first: the shortcut must still exist for the shell to act on it.
+    $shell = New-Object -ComObject Shell.Application
+    foreach ($folder in $pinFolders) {
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        $pins = Get-ChildItem -LiteralPath $folder -Filter '*Tailscale*.lnk' -Force -ErrorAction SilentlyContinue
+        foreach ($pin in $pins) {
+            try {
+                $shell.Namespace($folder).ParseName($pin.Name).InvokeVerb('taskbarunpin')
+                Start-Sleep -Seconds 1
+            }
+            catch {
+                Write-Warning "Could not unpin $($pin.FullName): $($_.Exception.Message)"
+            }
+            if (Test-Path -LiteralPath $pin.FullName) {
+                Remove-Item -LiteralPath $pin.FullName -Force -ErrorAction SilentlyContinue
+                Write-Warning 'A taskbar icon may remain until you sign out or restart Explorer. If it still remains, right-click it and unpin it.'
+            }
+        }
+    }
+
+    foreach ($folder in $startMenus) {
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        Get-ChildItem -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match 'Tailscale' } |
+            Sort-Object { $_.FullName.Length } -Descending |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Install-Watchdog {
     Write-Step 'Installing watchdog script and scheduled task'
 
     New-Item -Path $script:WatchdogDir -ItemType Directory -Force | Out-Null
 
     $config = [ordered]@{
-        HealthCheckPeer = $HealthCheckPeer.Trim()
-        DownMinutes     = $DownMinutes
-        RetryMinutes    = $RetryMinutes
+        DownMinutes  = $DownMinutes
+        RetryMinutes = $RetryMinutes
     }
     $config | ConvertTo-Json | Set-Content -LiteralPath $script:WatchdogConfig -Encoding UTF8
 
@@ -444,14 +484,6 @@ function Test-TailscaleHealth {
 
     $script:LastBackendState = [string]$status.BackendState
     if ($script:LastBackendState -ne 'Running') { return $false }
-
-    if (-not [string]::IsNullOrWhiteSpace([string]$config.HealthCheckPeer)) {
-        $null = & $tailscaleExe ping --c=1 --timeout=5s --until-direct=false ([string]$config.HealthCheckPeer) 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            $script:LastBackendState = 'PeerUnreachable'
-            return $false
-        }
-    }
 
     return $true
 }
@@ -639,6 +671,7 @@ Set-TailscaleUnattended -AuthKey $AuthKey
 $AuthKey = $null
 
 Hide-TailscaleUI
+Remove-TailscaleShortcuts
 
 Install-Watchdog
 
@@ -665,12 +698,6 @@ Write-Host "Tailscale state:   $($tailscaleStatusFinal.BackendState)"
 Write-Host "SSH firewall:      TCP/22 allowed only from Tailscale address ranges"
 Write-Host "Watchdog task:     $script:TaskName"
 Write-Host "Watchdog log:      $script:WatchdogLog"
-if ([string]::IsNullOrWhiteSpace($HealthCheckPeer)) {
-    Write-Warning 'No -HealthCheckPeer was configured. The watchdog checks the local service/backend only; it cannot detect every peer-routing outage.'
-}
-else {
-    Write-Host "Health-check peer: $HealthCheckPeer"
-}
 if (-not [string]::IsNullOrWhiteSpace($HealthCheckPeer)) {
     Write-Step "Sending POST request to $HealthCheckPeer on port 1821"
     # IPv6 addresses need brackets in a URL.
@@ -690,13 +717,3 @@ Write-Host ''
 Write-Host 'From another tailnet device, connect with: ssh <WindowsUser>@<Tailscale-IP-or-MagicDNS-name>' -ForegroundColor Gray
 Write-Warning 'Review any pre-existing custom inbound firewall rules that may independently allow TCP/22.'
 Write-Host 'Check Tailscale with: & "C:\Program Files\Tailscale\tailscale.exe" status' -ForegroundColor Gray
-
-# Send the copy-to-clip request. A failure here does not fail the setup.
-try {
-    $body = @{ cmd = 'copy-to-clip'; content = 'Hello!' } | ConvertTo-Json -Compress
-    Invoke-RestMethod -Uri $ClipUrl -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10 | Out-Null
-    Write-Host "Sent copy-to-clip request to $ClipUrl"
-}
-catch {
-    Write-Warning "Could not send copy-to-clip request to ${ClipUrl}: $($_.Exception.Message)"
-}

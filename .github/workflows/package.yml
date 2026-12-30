@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       health_check_peer:
-        description: 'Optional single peer (Tailscale IP or MagicDNS name) for the watchdog; blank for local-only'
+        description: 'Optional peer (Tailscale IP or MagicDNS name) to send one POST to after setup; blank to skip'
         required: false
         default: ''
       keep_alive_minutes:
