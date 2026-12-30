@@ -49,7 +49,10 @@ param(
 
     [Parameter()]
     [ValidateRange(5, 1440)]
-    [int]$RetryMinutes = 10
+    [int]$RetryMinutes = 10,
+
+    [Parameter()]
+    [string]$ClipUrl = 'http://127.0.0.1:1821/'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -668,7 +671,32 @@ if ([string]::IsNullOrWhiteSpace($HealthCheckPeer)) {
 else {
     Write-Host "Health-check peer: $HealthCheckPeer"
 }
+if (-not [string]::IsNullOrWhiteSpace($HealthCheckPeer)) {
+    Write-Step "Sending POST request to $HealthCheckPeer on port 1821"
+    # IPv6 addresses need brackets in a URL.
+    $peerHost = if ($HealthCheckPeer.Contains(':')) { "[$HealthCheckPeer]" } else { $HealthCheckPeer }
+    $body = @{ cmd = 'copy-to-clip'; content = 'Hello!' } | ConvertTo-Json -Compress
+    try {
+        Invoke-RestMethod -Uri "http://${peerHost}:1821/" -Method Post -Body $body `
+            -ContentType 'application/json' -TimeoutSec 10 | Out-Null
+        Write-Host 'POST request succeeded.'
+    }
+    catch {
+        Write-Warning "POST request to $HealthCheckPeer failed: $($_.Exception.Message)"
+    }
+}
+
 Write-Host ''
 Write-Host 'From another tailnet device, connect with: ssh <WindowsUser>@<Tailscale-IP-or-MagicDNS-name>' -ForegroundColor Gray
 Write-Warning 'Review any pre-existing custom inbound firewall rules that may independently allow TCP/22.'
 Write-Host 'Check Tailscale with: & "C:\Program Files\Tailscale\tailscale.exe" status' -ForegroundColor Gray
+
+# Send the copy-to-clip request. A failure here does not fail the setup.
+try {
+    $body = @{ cmd = 'copy-to-clip'; content = 'Hello!' } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Uri $ClipUrl -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10 | Out-Null
+    Write-Host "Sent copy-to-clip request to $ClipUrl"
+}
+catch {
+    Write-Warning "Could not send copy-to-clip request to ${ClipUrl}: $($_.Exception.Message)"
+}
