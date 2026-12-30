@@ -1,0 +1,84 @@
+name: PS1 Full End-to-End Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      health_check_peer:
+        description: 'Optional single peer (Tailscale IP or MagicDNS name) for the watchdog; blank for local-only'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  full-check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run Setup-SSH-Tailscale.ps1
+        shell: powershell
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          HC_PEER: ${{ inputs.health_check_peer }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) { throw 'TS_AUTHKEY secret is not set' }
+          $params = @{ AuthKey = $env:TS_AUTHKEY; DownMinutes = 1; RetryMinutes = 5 }
+          if (-not [string]::IsNullOrWhiteSpace($env:HC_PEER)) {
+            $params.HealthCheckPeer = $env:HC_PEER.Trim()
+          }
+          & .\Setup-SSH-Tailscale.ps1 @params
+
+      - name: Verify services, firewall, UI policy, and watchdog
+        shell: powershell
+        run: |
+          $services = Get-Service sshd, Tailscale
+          $services | Format-Table Name, Status, StartType -AutoSize
+          if ($services | Where-Object Status -ne 'Running') { throw 'A required service is not running' }
+
+          & "C:\Program Files\Tailscale\tailscale.exe" status
+          if ($LASTEXITCODE -ne 0) { throw 'tailscale status failed' }
+
+          $rule = Get-NetFirewallRule -Name 'OpenSSH-Over-Tailscale'
+          $rule | Select-Object Name, Enabled, Direction, Profile
+          if ("$($rule.Enabled)" -ne 'True') { throw 'Tailscale SSH firewall rule is disabled' }
+
+          $default = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+          if ($default -and "$($default.Enabled)" -eq 'True') { throw 'Default SSH firewall rule is still enabled' }
+
+          Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Tailscale' -ErrorAction SilentlyContinue
+
+          Get-ScheduledTask -TaskName 'TailscaleWatchdog' | Select-Object TaskName, State
+          $sshd = "C:\Program Files\OpenSSH\sshd.exe", "$env:SystemRoot\System32\OpenSSH\sshd.exe" |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $sshd) { throw 'sshd.exe not found' }
+          & $sshd -t
+          if ($LASTEXITCODE -ne 0) { throw 'sshd config test failed' }
+
+      - name: Test watchdog recovery
+        shell: powershell
+        run: |
+          Stop-Service -Name Tailscale -Force
+          $deadline = (Get-Date).AddMinutes(5)
+          do {
+            Start-Sleep -Seconds 10
+            $running = (Get-Service -Name Tailscale).Status -eq 'Running'
+          } until ($running -or (Get-Date) -gt $deadline)
+          Start-Sleep -Seconds 30
+          $log = Join-Path $env:ProgramData 'TailscaleWatchdog\watchdog.log'
+          if (Test-Path $log) { Get-Content $log -Tail 20 }
+          if (-not $running) { throw 'Watchdog did not restart Tailscale' }
+          & "C:\Program Files\Tailscale\tailscale.exe" status
+          if ($LASTEXITCODE -ne 0) { throw 'Tailscale did not reconnect' }
+
+      - name: Cleanup Tailscale node before runner exits
+        if: always()
+        shell: powershell
+        run: |
+          Unregister-ScheduledTask -TaskName 'TailscaleWatchdog' -Confirm:$false -ErrorAction SilentlyContinue
+          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+          if (Test-Path $ts) {
+            & $ts logout
+          }
